@@ -44,7 +44,7 @@ CleanYourTV 把 Android TV 的外觀換成了蘋果風格，但手感換不了�
 
 `tv.sh <ip> gui` 可以直接拉起介面。
 
-## 五道牆（也就是這個專案的全部內容）
+## 六道牆（也就是這個專案的全部內容）
 
 | 你以為的問題 | 實際情況 |
 |---|---|
@@ -53,6 +53,7 @@ CleanYourTV 把 Android TV 的外觀換成了蘋果風格，但手感換不了�
 | 配對成功卻完全沒反應 | Android 9 把 `BluetoothHidHost.connect()` / `setPriority()` 放進了隱藏 API 黑名單，一般反射會丟出 `NoSuchMethodException`，看起來像「被 Sony 刪掉了」。用 `VMRuntime.setHiddenApiExemptions("L")` 解除限制後立刻就連上 |
 | 解除綁定後重新配對，介面全綠但按鍵沒反應 | 介面讀到的 `state=2` 只是 L2CAP 通道開了。直接呼叫 `removeBond()` 會讓堆疊走 `btif_hh_virtual_unplug` 報 `status=5`，舊 uhid 句柄處於半死狀態；重連複用同一個 fd，只能拿到 66 位元組的殘缺 report map（完整是 86）、`attr_mask=0`，核心拒絕註冊輸入節點。**重啟藍牙或重啟電視都無效**，壞資料留在 gatt 快取裡。2.2 起改成先斷開 HID、1.6 秒後再解綁 |
 | 配對要空等 30 秒然後失敗 | 遙控器是純 BLE，堆疊卻記成 DUAL（`btif_get_device_type: type 2`），先試 BR/EDR。最後必然是 `L2CA_RemoveFixedChnl CID:0x0006 not connected` / `btm_proc_smp_cback: p_dev_rec is NULL`。2.2 起強制 `createBond(TRANSPORT_LE)`，0.9 秒完成 |
+| 待機一晚，第二天遙控器失聯 | 電視深度待機時會由本地側主動拆掉 BLE HID 鏈路（HCI `0x16` = 22，本地主機終止；不是逾時 8，也不是遙控器主動斷 19），而且不會自己回來。這台電視的藍牙堆疊**完全不發** `hid.profile.CONNECTION_STATE_CHANGED` 廣播，靠監聽斷線事件沒用。2.3 起加守護服務：`SCREEN_ON` / 開機自動回連，並每 6 秒輪詢核心輸入節點保底 |
 
 第一道牆長這樣——畫面一直轉圈，日誌裡卻一直有裝置：
 
@@ -64,7 +65,7 @@ CleanYourTV 把 Android TV 的外觀換成了蘋果風格，但手感換不了�
 
 | 檔案 | 版本 | 說明 |
 |---|---|---|
-| [btpair.apk](https://github.com/koukanana/openappletvremot/releases/latest/download/btpair.apk) | 2.2 | 遙控器配對助手：掃描 / 配對 / HID 連線 / 狀態診斷 / 按鍵映射狀態 |
+| 2.3 | 遙控器配對助手：掃描 / 配對 / HID 連線 / 狀態診斷 / 按鍵映射狀態 / 喚醒與開機自動回連 |
 | [btremap.apk](https://github.com/koukanana/openappletvremot/releases/latest/download/btremap.apk) | 1.1 | 遙控器按鍵映射：無障礙服務，把 Home / TV / 語音鍵轉到別處 |
 
 ```bash
@@ -162,6 +163,25 @@ git clone https://github.com/koukanana/openappletvremot ~/.workbuddy/skills/open
 - **BTRemap**（`assets/btremap`）：一個精簡到最小的 `AccessibilityService`，宣告 `CAPABILITY_CAN_REQUEST_FILTER_KEY_EVENTS`，只做兩件事——執行系統全域動作（`GLOBAL_ACTION_HOME` 等），或啟動某個 Activity（可附帶 `KEY_EVENT` extra）。對應設定存在 `Settings.Secure.btremap_map`，改完即時生效，不用重新開機。
 
 為什麼不做「攔截 A 鍵再送出 B 鍵」：`INJECT_EVENTS` 是簽章權限，第三方應用程式拿不到。所以重新對應的上限就是「全域動作 + 啟動畫面」，首頁和 TV 鍵剛好落在能力範圍內。
+
+## 喚醒自動回連（2.3 起）
+
+配對一次之後不該再手動點。BTPair 有一個常駐 `GuardService`：
+
+- **喚醒**：`android.intent.action.SCREEN_ON`（這台機實測喚醒後 4ms 就發，比索尼私有的 `com.sony.dtv.intent.action.SCREEN_ON` 更早，後者只定向投給自家套件）。
+- **開機**：`BOOT_COMPLETED` 加 `START_STICKY`。
+- **保底**：每 6 秒看一次核心輸入節點——這台電視的藍牙堆疊**不發** `hid.profile.CONNECTION_STATE_CHANGED`（前景 50 + 背景 50 筆、跨 2 分鐘，一筆 HID 都沒有），只靠監聽事件會漏。
+- 以 0 / 1.5 / 4 / 9 / 15 秒退避重連；`state=2` 但節點缺失的假連線走「先斷再連」。
+- 手動按「斷開」後不搶連（`--ez mute true|false` 也可從 adb 切換）。
+
+每次斷線都會留一行：
+
+```bash
+adb shell cat /sdcard/Android/data/com.atvremote.pair/files/btpair-guard.log
+```
+
+格式如 `DROP C0:5D:... hidState=0 btOn=true interactive=true lastOkAgo=13500s`，恢復時補上 `RECOVERED ... gap=4s`。
+
 
 ## 關於語音鍵（未驗證，不是不能）
 

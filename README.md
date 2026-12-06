@@ -48,7 +48,7 @@ CleanYourTV 把 Android TV 的皮换成了苹果风味，但手感换不了。Ap
 
 配对前记得让遥控器进入配对模式（同时长按**主页 + 菜单** 5 秒到指示灯快闪）。只是「扫描得到」不代表「可以配对」——普通广播下发起配对会白等 30 秒然后失败，界面日志会提示你重新按组合键。
 
-## 五个坑（也是这个项目的全部内容）
+## 六个坑（也是这个项目的全部内容）
 
 | 你以为的问题 | 真实情况 |
 |---|---|
@@ -57,6 +57,7 @@ CleanYourTV 把 Android TV 的皮换成了苹果风味，但手感换不了。Ap
 | 配对成功却完全没反应 | Android 9 把 `BluetoothHidHost.connect()` / `setPriority()` 放进了隐藏 API 黑名单，普通反射抛 `NoSuchMethodException`，看起来像"被索尼删了"。用 `VMRuntime.setHiddenApiExemptions("L")` 解除限制后立刻连通 |
 | 解绑后重新配对，界面全绿但按键没反应 | 界面读到的 `state=2` 只是 L2CAP 通道开了。解绑时直接 `removeBond()` 会让栈走 `btif_hh_virtual_unplug` 报 `status=5`，旧 uhid 句柄处于半死状态；重连复用同一个 fd，只能拿到 66 字节的残缺 report map（完整是 86）、`attr_mask=0`，内核拒绝注册输入节点。**重启蓝牙进程或重启电视都无效**，坏数据留在 gatt 缓存里。2.2 起改成先断开 HID、1.6 秒后再解绑 |
 | 配对要空等 30 秒然后失败 | 遥控器是纯 BLE，栈却把它记成 DUAL（`btif_get_device_type: type 2`），先试 BR/EDR。最后必然是 `L2CA_RemoveFixedChnl CID:0x0006 not connected` / `btm_proc_smp_cback: p_dev_rec is NULL`。2.2 起强制 `createBond(TRANSPORT_LE)`，0.9 秒完成 |
+| 待机一晚，第二天遥控器失联 | 电视深度待机时本地侧会主动拆掉 BLE HID 链路（HCI `0x16` = 22，本地主机终止；不是超时 8，也不是遥控器主动断 19），开机后不会自己回来。而且这台电视的蓝牙栈**根本不发** `hid.profile.CONNECTION_STATE_CHANGED` 广播，靠监听断连事件没用。2.3 起加守护服务：`SCREEN_ON` / 开机自动回连，并每 6 秒轮询内核输入节点兜底 |
 
 第一堵墙长这样——界面在转圈，日志里却一直有设备：
 
@@ -68,7 +69,7 @@ CleanYourTV 把 Android TV 的皮换成了苹果风味，但手感换不了。Ap
 
 | 文件 | 版本 | 说明 |
 |---|---|---|
-| [btpair.apk](https://github.com/koukanana/openappletvremot/releases/latest/download/btpair.apk) | 2.2 | 遥控器配对助手：扫描 / 配对 / HID 连接 / 状态诊断 / 按键映射状态 |
+| [btpair.apk](https://github.com/koukanana/openappletvremot/releases/latest/download/btpair.apk) | 2.3 | 遥控器配对助手：扫描 / 配对 / HID 连接 / 状态诊断 / 按键映射状态 / 开机唤醒自动回连 |
 | [btremap.apk](https://github.com/koukanana/openappletvremot/releases/latest/download/btremap.apk) | 1.1 | 遥控器按键映射：无障碍服务，把 Home / TV / 语音键转到别处 |
 
 ```bash
@@ -167,6 +168,24 @@ git clone https://github.com/koukanana/openappletvremot ~/.workbuddy/skills/open
 
 为什么不做"拦截 A 键发出 B 键"：`INJECT_EVENTS` 是签名权限，第三方应用拿不到。所以重映射的上限就是"全局动作 + 启动界面"，Home 和 TV 键正好落在能力范围内。
 
+## 开机 / 唤醒自动回连（2.3 起）
+
+配对一次之后不该再手动点。BTPair 里有一个前台服务 `GuardService`：
+
+- **唤醒**：收 `android.intent.action.SCREEN_ON`（这台机上实测唤醒后 4ms 就发，比索尼私有的 `com.sony.dtv.intent.action.SCREEN_ON` 还早，后者只定向投给自家包，第三方拿不到）。
+- **开机**：`BOOT_COMPLETED` + `START_STICKY`。
+- **兜底**：每 6 秒看一眼内核输入节点还在不在——因为这台电视的蓝牙栈**不发** `hid.profile.CONNECTION_STATE_CHANGED`（广播历史里 50+ 条、跨 2 分钟，一条 HID 都没有），只靠监听事件会漏掉。
+- 发现节点没了就按 0 / 1.5 / 4 / 9 / 15 秒退避重连；`state=2` 但节点缺失的假连接走"先断再连"。
+- **手动点「断开」后不抢连**（写入 `guardMuted`），再点「连接」或「重连」恢复。命令行也能切：`am start -n com.atvremote.pair/.MainActivity --ez mute true|false`。
+
+掉线不再需要猜：每次「节点正常 → 异常」都会落一行到
+
+```bash
+adb shell cat /sdcard/Android/data/com.atvremote.pair/files/btpair-guard.log
+```
+
+格式如 `DROP C0:5D:... hidState=0 btOn=true interactive=true lastOkAgo=13500s`，恢复时补一行 `RECOVERED ... gap=4s`。logcat 只有 1MB、几小时就滚没了，这个文件才是取证用的。
+
 ## 关于语音键（未验证，不是不能）
 
 已知事实：这台电视本机**没有麦克风**——`/proc/asound/cards` 为空、`audio_policy` 里输入设备为空、`pm list features` 只有 `android.hardware.audio.output`。索尼的语音链路是"遥控器麦采集 → 蓝牙回传 → 电视识别"，所以只把语音键映射成"唤起语音"，界面可能起来但电视没有拾音入口。
@@ -218,6 +237,7 @@ docs/完整指南.md             技术版：逐步操作 + 提示词全文
 
 | 版本 | 日期 | 主要变化 |
 |---|---|---|
+| v2.3 | 2026-12-06 | 守护服务：开机 / 唤醒（`SCREEN_ON`）自动回连，6 秒轮询兜底（本机蓝牙栈不发 HID 断连广播）；掉线时间与上下文落盘 `btpair-guard.log`；手动「断开」后不抢连 |
 | [v2.2](https://github.com/koukanana/openappletvremot/releases/tag/v2.2) | 2026-11-21 | 修掉「解绑 → 重新配对 → 界面正常但按键失效」：状态判定加内核输入节点核对、解绑前先断开 HID、异常时一键「修复」、配对强制走 LE（30 秒超时 → 0.9 秒） |
 | v2.1 | 2026-11-21 | 应用图标与名称、右下角按键映射面板、修焦点态撑破容器 |
 | v2.0 | 2026-11-21 | 完整图形界面：设备列表自选、右侧状态面板、重连与解绑 |

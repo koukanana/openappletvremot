@@ -44,7 +44,7 @@ CleanYourTV は Android TV の見た目を Apple 風に変えてくれる。で�
 
 コマンドラインからは `tv.sh <ip> gui` で開けます。
 
-## 五つの壁（＝このプロジェクトの全部）
+## 六つの壁（＝このプロジェクトの全部）
 
 | 思い込み | 実際 |
 |---|---|
@@ -53,6 +53,7 @@ CleanYourTV は Android TV の見た目を Apple 風に変えてくれる。で�
 | ペアリングは成功したのに、まったく反応しない | Android 9 が `BluetoothHidHost.connect()` / `setPriority()` を hidden API のブロックリストに入れている。普通のリフレクションでは `NoSuchMethodException` になり、「Sony がメソッドを削除した」ように見える。`VMRuntime.setHiddenApiExemptions("L")` を先に呼べば両方通り、接続は即座に確立する |
 | ペアリング解除後に再ペアリングすると、UI は正常なのにキーが効かない | UI が読む `state=2` は L2CAP チャンネルが開いただけです。`removeBond()` を直接呼ぶとスタックが `btif_hh_virtual_unplug` を `status=5` で失敗させ、半死状態の uhid ハンドルが残ります。再接続は同じ fd を再利用し、66 バイトに切り詰められた report map（完全なら 86）と `attr_mask=0` しか取れないため、カーネルが入力デバイスの登録を拒否します。**Bluetooth の再起動もテレビの再起動も無効** — 壊れたデータは gatt キャッシュに残ります。2.2 以降は解除前に HID を切断し 1.6 秒待ちます |
 | ペアリングが 30 秒待たされた末に失敗する | リモコンは BLE 専用なのに、スタックは DUAL（`btif_get_device_type: type 2`）として記録し、先に BR/EDR を試します。最後は必ず `L2CA_RemoveFixedChnl CID:0x0006 not connected` / `btm_proc_smp_cback: p_dev_rec is NULL` になります。2.2 以降は `createBond(TRANSPORT_LE)` を強制し 0.9 秒で完了します |
+| 一晩待機すると翌朝リモコンが反応しない | 深い待機中にテレビ側が BLE HID リンクを自ら切断します（HCI `0x16` = 22、ローカルホストによる終了。タイムアウトの 8 でもリモコン側の 19 でもありません）。しかも自然に復帰しません。この機種の Bluetooth スタックは `hid.profile.CONNECTION_STATE_CHANGED` を**一切ブロードキャストしない**ため、切断イベントの監視は無意味です。2.3 からは `SCREEN_ON` / 起動時に自動再接続し、6 秒ごとに入力ノードを監視します |
 
 一つ目の壁はこういう見た目。画面は回り続け、ログにはデバイスが出続けている：
 
@@ -64,7 +65,7 @@ CleanYourTV は Android TV の見た目を Apple 風に変えてくれる。で�
 
 | ファイル | バージョン | 内容 |
 |---|---|---|
-| [btpair.apk](https://github.com/koukanana/openappletvremot/releases/latest/download/btpair.apk) | 2.2 | リモコン接続アシスタント：スキャン / ペアリング / HID 接続 / 状態診断 / マッピング状態 |
+| 2.3 | リモコン接続アシスタント：スキャン / ペアリング / HID 接続 / 状態診断 / マッピング状態 / 復帰・起動時の自動再接続 |
 | [btremap.apk](https://github.com/koukanana/openappletvremot/releases/latest/download/btremap.apk) | 1.1 | キー再マッピングサービス：Home / TV / 音声キーを別の動作へ |
 
 ```bash
@@ -163,6 +164,25 @@ APK だけ再ビルドしたい場合（テレビは触らない）：
 
 「A キーを横取りして B キーを送る」をやらない理由：`INJECT_EVENTS` はシグネチャ権限で、サードパーティアプリには取れない。したがってリマップの上限は「グローバル動作＋アクティビティ起動」。ホームと TV はちょうどその範囲に収まる。
 
+## 復帰時の自動再接続（2.3 以降）
+
+一度ペアリングすれば、もうタップは要りません。BTPair には常駐の `GuardService` があります：
+
+- **復帰**：`android.intent.action.SCREEN_ON`（この機種では復帰後 4 ms で発火。ソニー私有の `com.sony.dtv.intent.action.SCREEN_ON` は自社パッケージ宛のみで、第三者には届きません）。
+- **起動**：`BOOT_COMPLETED` と `START_STICKY`。
+- **保険**：6 秒ごとに入力ノードを確認。このスタックは HID 切断ブロードキャストを**出さない**（履歴 50+50 件、2 分間で `hid.profile` は 0 件）ため、イベント監視だけでは取りこぼします。
+- 0 / 1.5 / 4 / 9 / 15 秒で再試行。`state=2` なのに入力ノードが無い場合は「先に切断してから接続」の修復経路へ。
+- 手動で「切断」を押すと自動再接続は止まります（`--ez mute true|false` でも可）。
+
+切断はすべて次のファイルに残ります：
+
+```bash
+adb shell cat /sdcard/Android/data/com.atvremote.pair/files/btpair-guard.log
+```
+
+`DROP C0:5D:... hidState=0 btOn=true interactive=true lastOkAgo=13500s` の後に `RECOVERED ... gap=4s` が続きます。
+
+
 ## 音声キーについて（未検証であって、不可能ではない）
 
 分かっている事実：このテレビ本体に**マイクが無い**。`/proc/asound/cards` は空、`audio_policy` の入力デバイスも空、`pm list features` には `android.hardware.audio.output` しかない。Sony の音声は「リモコンのマイク → Bluetooth で戻す → テレビが認識」という経路なので、音声キーを「音声起動」に割り当てても、UI は出てもテレビ側に収音口が無い。
@@ -214,6 +234,7 @@ docs/完整指南.md             技術版：手順＋プロンプト全文（�
 
 | バージョン | 日付 | 主な変更 |
 |---|---|---|
+| v2.3 | 2026-12-06 | 監視サービス：起動 / `SCREEN_ON` で自動再接続、6 秒ポーリングの保険（このスタックは HID 切断ブロードキャストを出さない）、切断時刻と状況を `btpair-guard.log` に記録、手動「切断」後は再接続しない |
 | [v2.2](https://github.com/koukanana/openappletvremot/releases/tag/v2.2) | 2026-11-21 | 「解除 → 再ペアリング → UI 正常だがキーが効かない」を修正：入力ノード検証、解除前の HID 切断、ワンタップ `修復`、LE 強制ペアリング（30 秒 → 0.9 秒） |
 | v2.1 | 2026-11-21 | アプリアイコンと名称、右下のキーマッピングカード、フォーカス時にボタンがはみ出す問題を修正 |
 | v2.0 | 2026-11-21 | フル GUI：一覧からデバイス選択、右側の状態パネル、再接続と解除 |

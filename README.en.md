@@ -44,7 +44,7 @@ After the fix: **D-pad, OK, Back, Home, Volume, Menu, Power and TV (remapped to 
 
 `tv.sh <ip> gui` opens it from the command line.
 
-## The five walls (which is the whole project)
+## The six walls (which is the whole project)
 
 | What you'd assume | What's actually going on |
 |---|---|
@@ -53,6 +53,7 @@ After the fix: **D-pad, OK, Back, Home, Volume, Menu, Power and TV (remapped to 
 | Pairing succeeds, then nothing responds | Android 9 put `BluetoothHidHost.connect()` / `setPriority()` on the hidden-API blocklist. Plain reflection throws `NoSuchMethodException`, which looks exactly like "Sony deleted the method". Calling `VMRuntime.setHiddenApiExemptions("L")` first makes both work — the connection goes up immediately |
 | Re-paired after unbinding: the UI looks perfect, but no key responds | What the UI reads as `state=2` only means the L2CAP channel opened. Calling `removeBond()` directly makes the stack run `btif_hh_virtual_unplug` with `status=5`, leaving a half-dead uhid handle behind. The reconnect reuses the same fd and only gets a 66-byte truncated report map (the full one is 86) with `attr_mask=0`, so the kernel refuses to register an input device. **Restarting Bluetooth or the TV does not help** — the bad data sits in the gatt cache. Since 2.2 the unbond flow disconnects HID first and waits 1.6s |
 | Pairing stalls for 30 seconds, then fails | The remote is BLE-only, but the stack records it as DUAL (`btif_get_device_type: type 2`) and tries BR/EDR first. It always ends at `L2CA_RemoveFixedChnl CID:0x0006 not connected` / `btm_proc_smp_cback: p_dev_rec is NULL`. Since 2.2 pairing forces `createBond(TRANSPORT_LE)` and finishes in 0.9s |
+| A night in standby, remote dead next morning | In deep standby the TV tears the BLE HID link down from the local side (HCI `0x16` = 22, terminated by local host — not a 8 timeout, not the remote's 19), and it does not come back by itself. This stack also **never emits** `hid.profile.CONNECTION_STATE_CHANGED` here, so listening for disconnects is useless. Since 2.3 a guard service reconnects on `SCREEN_ON` / boot and polls the kernel input node every 6s |
 
 Here's what the first wall looks like — the spinner spins forever while the log keeps showing the device:
 
@@ -64,7 +65,7 @@ Prefer not to build it yourself? Grab the prebuilt APKs from [Releases](https://
 
 | File | Version | What it is |
 |---|---|---|
-| [btpair.apk](https://github.com/koukanana/openappletvremot/releases/latest/download/btpair.apk) | 2.2 | Remote pairing assistant: scan / pair / HID connect / diagnostics / remap status |
+| 2.3 | Remote pairing assistant: scan / pair / HID connect / diagnostics / remap status / auto-reconnect after wake and boot |
 | [btremap.apk](https://github.com/koukanana/openappletvremot/releases/latest/download/btremap.apk) | 1.1 | Key remapping service: routes Home / TV / Voice somewhere else |
 
 ```bash
@@ -163,6 +164,25 @@ Two APKs, under 20KB combined, neither needs root:
 
 Why not "intercept key A and emit key B": `INJECT_EVENTS` is a signature permission that third-party apps cannot hold. So the ceiling for remapping is "global action + launch activity" — and Home and TV both happen to fit.
 
+## Auto-reconnect after wake (since 2.3)
+
+Pair once, never tap again. BTPair ships a foreground `GuardService`:
+
+- **Wake**: `android.intent.action.SCREEN_ON` — on this TV it fires 4 ms after wake, earlier than Sony's private `com.sony.dtv.intent.action.SCREEN_ON`, which is only delivered to Sony's own packages.
+- **Boot**: `BOOT_COMPLETED` plus `START_STICKY`.
+- **Fallback**: poll the kernel input node every 6 s. This stack emits **no** HID disconnect broadcast (50 foreground + 50 background historical broadcasts over 2 minutes, not one `hid.profile`), so event-only logic silently misses drops.
+- Retries at 0 / 1.5 / 4 / 9 / 15 s; "`state=2` but no input node" goes through the disconnect-first repair path.
+- Tapping `Disconnect` mutes it; `am start -n com.atvremote.pair/.MainActivity --ez mute true|false` does the same from adb.
+
+Every drop lands in `btpair-guard.log`:
+
+```bash
+adb shell cat /sdcard/Android/data/com.atvremote.pair/files/btpair-guard.log
+```
+
+Lines look like `DROP C0:5D:... hidState=0 btOn=true interactive=true lastOkAgo=13500s`, followed by `RECOVERED ... gap=4s`.
+
+
 ## About the voice key (unverified, not impossible)
 
 Known facts: this TV has **no built-in microphone** — `/proc/asound/cards` is empty, `audio_policy` lists no input devices, and `pm list features` only has `android.hardware.audio.output`. Sony's voice pipeline is "remote mic → Bluetooth back-channel → TV recognition", so mapping the voice key to "start voice" may bring up the UI, but there is nothing on the TV side to capture audio.
@@ -214,6 +234,7 @@ If you own another TV, pull requests are very welcome: test it, then add a `refe
 
 | Version | Date | Highlights |
 |---|---|---|
+| v2.3 | 2026-12-06 | Guard service: auto-reconnect on boot / `SCREEN_ON`, 6s input-node polling as fallback (this stack has no HID disconnect broadcast); drop time and context logged to `btpair-guard.log`; manual `Disconnect` mutes auto-reconnect |
 | [v2.2](https://github.com/koukanana/openappletvremot/releases/tag/v2.2) | 2026-11-21 | Fixes "unbind → re-pair → UI fine but keys dead": input-node verification in the status panel, HID disconnect before unbond, one-tap `Repair`, LE-forced pairing (30s timeout → 0.9s) |
 | v2.1 | 2026-11-21 | App icon and name, key-mapping card in the bottom-right, focus state no longer overflows its button |
 | v2.0 | 2026-11-21 | Full GUI: pick a device from the list, live status panel, reconnect and unbind |

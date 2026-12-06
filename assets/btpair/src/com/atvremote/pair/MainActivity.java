@@ -276,6 +276,7 @@ public class MainActivity extends Activity {
         }
 
         ensureHidProxy();
+        GuardService.start(this);
         seedBondedDevices();
         handleIntent(getIntent());
         ui.postDelayed(poller, 1200);
@@ -301,6 +302,10 @@ public class MainActivity extends Activity {
         }
         if (name != null && !name.trim().isEmpty()) {
             nameKeyword = name.trim();
+        }
+        // CLI 开关守护自动回连：--ez mute false / true（tv.sh 也能用）
+        if (it != null && it.hasExtra("mute")) {
+            guardMuted(it.getBooleanExtra("mute", false));
         }
         if (nameKeyword == null && (autoBond || hidOnly)) {
             nameKeyword = DEFAULT_NAME;
@@ -515,6 +520,7 @@ public class MainActivity extends Activity {
             public void onClick(View v) {
                 BluetoothDevice d = devOf(selected);
                 if (d == null) return;
+                guardMuted(false);
                 ensureHidProxy();
                 hidSetPriority(d, 100);
                 connectHid(d, 4);
@@ -529,6 +535,7 @@ public class MainActivity extends Activity {
             public void onClick(View v) {
                 BluetoothDevice d = devOf(selected);
                 if (d == null) return;
+                guardMuted(true);   // 手动断开是不想连，守护别跟用户对着干
                 boolean ok = hidDisconnect(d);
                 appendLog("断开 HID：" + (ok ? "已发出" : "失败"));
                 ui.postDelayed(new Runnable() {
@@ -1057,6 +1064,12 @@ public class MainActivity extends Activity {
         selected = e;
         unbondArmedAt = 0;
         bUnbond.setText("解除绑定");
+        // 记住这台，开机 / 唤醒时守护服务优先回连它
+        try {
+            getSharedPreferences(GuardService.PREF, MODE_PRIVATE).edit()
+                    .putString(GuardService.K_LAST_MAC, mac).apply();
+        } catch (Throwable ignored) {
+        }
         highlightSelected();
         refreshPanel();
     }
@@ -1417,6 +1430,7 @@ public class MainActivity extends Activity {
         if (d == null) {
             return;
         }
+        guardMuted(false);
         ensureHidProxy();
         // CONNECTED 但输入节点缺失 = 通道假连，先彻底断开再重挂，等待时间也要放宽
         boolean broken = hidState(d) == BluetoothProfile.STATE_CONNECTED && !inputDevicePresent(d);
@@ -1441,6 +1455,16 @@ public class MainActivity extends Activity {
                 connectHid(d, 4);
             }
         }, delay);
+    }
+
+    /** 手动「断开」后守护服务暂停自动回连；再点连接 / 重连即恢复。 */
+    private void guardMuted(boolean muted) {
+        try {
+            getSharedPreferences(GuardService.PREF, MODE_PRIVATE).edit()
+                    .putBoolean(GuardService.K_MUTED, muted).apply();
+        } catch (Throwable ignored) {
+        }
+        Log.i(TAG, "guard muted=" + muted);
     }
 
     private BluetoothDevice devOf(DeviceEntry e) {

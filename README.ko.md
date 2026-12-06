@@ -44,7 +44,7 @@ CleanYourTV는 Android TV의 겉모습을 Apple 스타일로 바꿔 주지만, �
 
 명령줄에서는 `tv.sh <ip> gui`로 열 수 있습니다.
 
-## 다섯 개의 벽 (이 프로젝트의 전부)
+## 여섯 개의 벽 (이 프로젝트의 전부)
 
 | 흔한 오해 | 실제 |
 |---|---|
@@ -53,6 +53,7 @@ CleanYourTV는 Android TV의 겉모습을 Apple 스타일로 바꿔 주지만, �
 | 페어링은 됐는데 전혀 반응이 없다 | Android 9가 `BluetoothHidHost.connect()` / `setPriority()`를 숨겨진 API 차단 목록에 넣었습니다. 평범한 리플렉션은 `NoSuchMethodException`을 던지므로 "Sony가 메서드를 지웠다"처럼 보입니다. `VMRuntime.setHiddenApiExemptions("L")`을 먼저 호출하면 둘 다 통과하고 연결이 즉시 올라갑니다 |
 | 페어링 해제 후 다시 페어링하면 UI는 정상인데 키가 안 먹힘 | UI가 읽는 `state=2`는 L2CAP 채널이 열린 것일 뿐입니다. `removeBond()`를 바로 호출하면 스택이 `btif_hh_virtual_unplug`를 `status=5`로 실패시키고 반쯤 죽은 uhid 핸들이 남습니다. 재연결은 같은 fd를 재사용해 66바이트로 잘린 report map(완전하면 86)과 `attr_mask=0`만 받고, 커널이 입력 장치 등록을 거부합니다. **블루투스 재시작도 TV 재부팅도 소용없습니다** — 잘못된 데이터가 gatt 캐시에 남습니다. 2.2부터는 해제 전에 HID를 끊고 1.6초 기다립니다 |
 | 페어링이 30초 동안 멈췄다가 실패함 | 리모컨은 BLE 전용인데 스택이 DUAL(`btif_get_device_type: type 2`)로 기록해 BR/EDR을 먼저 시도합니다. 항상 `L2CA_RemoveFixedChnl CID:0x0006 not connected` / `btm_proc_smp_cback: p_dev_rec is NULL`로 끝납니다. 2.2부터는 `createBond(TRANSPORT_LE)`를 강제해 0.9초에 완료됩니다 |
+| 하룻밤 대기 후 다음 날 리모컨이 먹통 | 깊은 대기 상태에서 TV가 스스로 BLE HID 링크를 끊습니다(HCI `0x16` = 22, 로컬 호스트 종료. 타임아웃 8도, 리모컨 측 19도 아님). 그리고 저절로 돌아오지 않습니다. 이 기기의 블루투스 스택은 `hid.profile.CONNECTION_STATE_CHANGED`를 **전혀 브로드캐스트하지 않으므로** 끊김 이벤트 감시는 무용지물입니다. 2.3부터는 `SCREEN_ON` / 부팅 시 자동 재연결하고 6초마다 입력 노드를 확인합니다 |
 
 첫 번째 벽은 이렇게 생겼습니다. 화면은 계속 돌아가는데 로그에는 기기가 계속 찍힙니다:
 
@@ -64,7 +65,7 @@ CleanYourTV는 Android TV의 겉모습을 Apple 스타일로 바꿔 주지만, �
 
 | 파일 | 버전 | 설명 |
 |---|---|---|
-| [btpair.apk](https://github.com/koukanana/openappletvremot/releases/latest/download/btpair.apk) | 2.2 | 리모컨 연결 도우미: 스캔 / 페어링 / HID 연결 / 상태 진단 / 매핑 상태 |
+| 2.3 | 리모컨 연결 도우미: 스캔 / 페어링 / HID 연결 / 상태 진단 / 매핑 상태 / 복귀·부팅 시 자동 재연결 |
 | [btremap.apk](https://github.com/koukanana/openappletvremot/releases/latest/download/btremap.apk) | 1.1 | 키 리매핑 서비스: Home / TV / 음성 키를 다른 동작으로 |
 
 ```bash
@@ -163,6 +164,25 @@ APK만 다시 빌드하려면(TV는 건드리지 않음):
 
 "A 키를 가로채 B 키를 보내기"를 하지 않는 이유: `INJECT_EVENTS`는 시그니처 권한이라 서드파티 앱이 가질 수 없습니다. 따라서 키 매핑의 상한은 "전역 동작 + 액티비티 실행"이고, 홈과 TV가 마침 그 범위에 들어갑니다.
 
+## 복귀 시 자동 재연결 (2.3부터)
+
+한 번 페어링하면 다시 누를 일이 없습니다. BTPair에는 상주 `GuardService`가 있습니다:
+
+- **복귀**: `android.intent.action.SCREEN_ON` (이 기기에서는 복귀 후 4 ms에 발생. 소니 전용 `com.sony.dtv.intent.action.SCREEN_ON`은 자사 패키지에만 전달됨).
+- **부팅**: `BOOT_COMPLETED` + `START_STICKY`.
+- **보완**: 6초마다 입력 노드 확인. 이 스택은 HID 끊김 브로드캐스트를 **보내지 않으므로**(전경 50 + 배경 50건, 2분 동안 `hid.profile` 0건) 이벤트만으로는 놓칩니다.
+- 0 / 1.5 / 4 / 9 / 15초 간격으로 재시도. `state=2`인데 입력 노드가 없으면 먼저 끊고 다시 연결하는 경로로 처리.
+- 수동으로 연결 해제를 누르면 자동 재연결이 멈춥니다(`--ez mute true|false` 동일).
+
+끊김은 모두 다음 파일에 남습니다:
+
+```bash
+adb shell cat /sdcard/Android/data/com.atvremote.pair/files/btpair-guard.log
+```
+
+`DROP C0:5D:... hidState=0 btOn=true lastOkAgo=13500s` 뒤에 `RECOVERED ... gap=4s`가 이어집니다.
+
+
 ## 음성 키에 대해 (미검증이지, 불가능이 아님)
 
 확인된 사실: 이 TV 본체에는 **마이크가 없습니다**. `/proc/asound/cards`가 비어 있고, `audio_policy`의 입력 장치도 비어 있으며, `pm list features`에는 `android.hardware.audio.output`만 있습니다. Sony의 음성 경로는 "리모컨 마이크 → 블루투스로 회신 → TV 인식"이므로, 음성 키를 "음성 실행"에 매핑해도 UI는 뜰지언정 TV 쪽에 소리를 받을 곳이 없습니다.
@@ -214,6 +234,7 @@ docs/完整指南.md             기술 버전: 단계별 절차 + 프롬프트 
 
 | 버전 | 날짜 | 주요 변경 |
 |---|---|---|
+| v2.3 | 2026-12-06 | 감시 서비스: 부팅 / `SCREEN_ON` 자동 재연결, 6초 폴링 보완(이 스택은 HID 끊김 브로드캐스트를 보내지 않음), 끊김 시각과 상황을 `btpair-guard.log`에 기록, 수동 연결 해제 후에는 재연결하지 않음 |
 | [v2.2](https://github.com/koukanana/openappletvremot/releases/tag/v2.2) | 2026-11-21 | "해제 → 재페어링 → UI 정상인데 키 미동작" 수정: 입력 노드 검증, 해제 전 HID 연결 종료, 원탭 `복구`, LE 강제 페어링(30초 → 0.9초) |
 | v2.1 | 2026-11-21 | 앱 아이콘과 이름, 오른쪽 아래 키 매핑 카드, 포커스 시 버튼이 넘치는 문제 수정 |
 | v2.0 | 2026-11-21 | 전체 GUI: 목록에서 기기 선택, 오른쪽 상태 패널, 재연결과 해제 |

@@ -76,3 +76,41 @@
 | `createBond()` 等 30 秒必失败 | 日志 `btif_get_device_type: type 2`（DUAL）。纯 BLE 遥控器被当成双模，栈先试 BR/EDR，最后 `L2CA_RemoveFixedChnl CID:0x0006 not connected` / `btm_proc_smp_cback: p_dev_rec is NULL`，SMP 通道从未建立 | 反射调 `BluetoothDevice.setType(DEVICE_TYPE_LE)` + `createBond(int transport)` 传 `TRANSPORT_LE`，配对 1 秒内完成 |
 | 配对失败后广播里还能看到遥控器 | 能看到广播 ≠ 处于配对模式。普通广播不会接受配对，`createBond` 必然超时 | 提示用户长按组合键至指示灯快闪，再发起配对 |
 | `adb shell input tap` 点在按钮上没反应 | 列表在扫描中不断 `markListDirty` 重建，点击被吞；且列表行会滚动，固定坐标点到了别的设备 | 先「停止」扫描再点；或用 `am start --es mac <MAC> --ez autobond true` 走 Intent 直达，不依赖坐标 |
+
+## 待机断链 / 自动回连（btpair 2.3 踩过的）
+
+| 现象 | 真实原因 | 处置 |
+|---|---|---|
+| 放一晚上，第二天遥控器完全没反应，重连一下就好 | 深度待机时本地侧主动拆了 BLE HID 链路。`dumpsys bluetooth_manager` 的 Connection Events 里是 `DISCONNECTED reason=22`，即 HCI `0x16` **Connection Terminated By Local Host**；不是 `8`（射频超时）也不是 `19`（遥控器主动断） | 别指望它自己回来。加守护服务，开机/唤醒后主动 `connect()` |
+| 待机醒来后没自动回连 | 电视侧不会自动重连 HOGP，profile 里 `mInputDevices` 还留着 2，看着像在，实际没有输入节点 | 唤醒时按「内核节点是否在」判断，而不是按 profile state |
+| 监听 `hid.profile.CONNECTION_STATE_CHANGED` 收不到任何广播 | 这台 MTK/Sony 9.0 的栈**根本不发** HID 状态广播：`dumpsys activity broadcasts` 的 historical（前台 50 条 + 后台 50 条，跨约 2 分钟）里一条 `hid.profile` 都没有，但同一时段 profile 日志明确有 `Connection state 2->3->0` | 加 6 秒轮询内核 `InputDevice` 兜底；广播只当额外奖励 |
+| 唤醒该听哪个广播 | `android.intent.action.SCREEN_ON` 实测 **唤醒后 4ms** 由 uid 1000 发出、ordered 分发，早于索尼私有 `com.sony.dtv.intent.action.SCREEN_ON`（后者带 `pkg=` 定向投给 heatcontrol/audiooutput/panelsettings 等自家包，第三方收不到）。`ACTION_USER_PRESENT` 电视无锁屏基本不发 | 注册运行时 receiver 收 `SCREEN_ON`；manifest 声明收不到（隐式广播限制），要常驻前台服务 |
+| 守护服务写了 `startForegroundService` 但被 `am startservice` 拒 | 服务 `android:exported="false"`，shell（uid 2000）无权访问 —— 这是对的，别为了调试改成 exported | 用 app 内的 `--ez kick true` / `--ez mute true|false` Intent 入口调试 |
+| 想在 shell 里关蓝牙复现断链 | `svc bluetooth disable` 需要 root（静默失败）；这台机的 `cmd bluetooth_manager` 返回 `No shell command implementation` | 走 UI「断开」按钮，或等自然待机 |
+
+## 「电视主动拆 BLE 链路」的真相（HCI 层实锤，2026-12-06）
+
+从 `dumpsys bluetooth_manager` 里那段 `BTSNOOP_LOG_SUMMARY` 可以还原出 HCI 原始日志（不是猜的）：
+
+1. base64 → 前 9 字节是 btsnooz 头，其余是 zlib 流；inflate 后是记录流
+2. 每个记录：`incl_len(u16 LE) + orig_len(u16 LE) + 4 字节增量 + payload`
+3. payload 首字节是包类型：`0x20`=命令、`0x10`=事件、`0x11/0x21`=ACL 收发
+
+拿到的结论：
+
+| 事实 | 证据 |
+|---|---|
+| 拆链是**电视自己**发起的 | `CMD 0x0406 DISCONNECT handle=0x0200 reason=0x13`，0.13 s 后 `EVT 0x05 reason=0x16`（=dumpsys 里那个 reason=22） |
+| reason=0x13 不是"信号差" | 0x13 = Remote User Terminated Connection，是 host 在"对端/用户请求"语义下用的码；射频超时才会是 0x08 |
+| 断完立刻自己连回来 | 断链后 **5 ms** 就出现 `EVT 0x3e/0x01`（本机 central 主动连），随后 `LE Start Encryption` + 重读 GATT |
+| 有固定节拍 | 3 天 3 小时共 20 次；能精确读到的一轮间隔 **正好 90 分钟**，其余为其整数倍（长静默时 32 位微秒增量回绕 71.6 分钟一圈，圈数丢失） |
+| 待机时才致命 | 08:25 那轮：`DISCONNECT 52.753` → `CONNECTED 52.802/53.006` → `DISCONNECT 54.159`。主机在 1.2 s 内接了又掐，之后不再重试 |
+
+### 能不能关掉？不能
+
+- `settings list global/secure/system` 里没有任何 bluetooth standby / idle / sleep 键（只有 `bluetooth_on`、`bluetooth_input_device_priority_*`）
+- `getprop` 里也没有 BT 待机策略（只有 `persist.bt.avrcp.ct`、`net.bt.name`）
+- TV 菜单实测：`Bluetooth 设定` 只有开/关 + 已注册设备；`遥控器` 只有语音按钮 + 软件版本；`网络 → 其他选项 → 远程启动` 虽已开启，但只负责"网络唤醒"，不管 BLE 链路；`设备偏好设置` 里没有电源/节能项
+- `com.sony.dtv.settingsprovider` 有 READ/WRITE_SETTINGS 保护，shell 读不了，即便读到也是同一批键
+
+结论：这条 90 分钟节拍在 Sony 遥控器管理（`com.sony.dtv.remotecontrolsettings` / UEI QuickSet）+ AOSP HID host 内部，无 root 改不了。唯一零成本解法是 app 侧自动回连，别指望设置里有关。

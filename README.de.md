@@ -44,7 +44,7 @@ Nach dem Fix: **Steuerkreuz, OK, Zurück, Home, Lautstärke, Menü, Ein/Aus und 
 
 Über die Kommandozeile: `tv.sh <ip> gui`.
 
-## Die fünf Mauern (= das ganze Projekt)
+## Die sechs Mauern (= das ganze Projekt)
 
 | Was man vermutet | Was tatsächlich los ist |
 |---|---|
@@ -53,6 +53,7 @@ Nach dem Fix: **Steuerkreuz, OK, Zurück, Home, Lautstärke, Menü, Ein/Aus und 
 | Pairing klappt, danach reagiert nichts | Android 9 hat `BluetoothHidHost.connect()` / `setPriority()` auf die Sperrliste der versteckten APIs gesetzt. Normale Reflection wirft `NoSuchMethodException` – das sieht exakt so aus, als hätte Sony die Methode entfernt. Ein vorheriger Aufruf von `VMRuntime.setHiddenApiExemptions("L")` lässt beides durch, und die Verbindung steht sofort |
 | Nach dem Entkoppeln neu gekoppelt: UI sieht perfekt aus, keine Taste reagiert | Was die UI als `state=2` liest, bedeutet nur, dass der L2CAP-Kanal offen ist. Ein direktes `removeBond()` lässt den Stack `btif_hh_virtual_unplug` mit `status=5` scheitern und hinterlässt ein halbtotes uhid-Handle. Die Neuverbindung nutzt denselben fd und bekommt nur eine auf 66 Byte abgeschnittene report map (vollständig wären es 86) mit `attr_mask=0`, woraufhin der Kernel die Registrierung des Eingabegeräts verweigert. **Weder Bluetooth-Neustart noch TV-Neustart hilft** — die kaputten Daten liegen im gatt-Cache. Seit 2.2 trennt der Entkoppelvorgang zuerst HID und wartet 1,6 s |
 | Die Kopplung hängt 30 Sekunden und scheitert dann | Die Fernbedienung ist reines BLE, der Stack führt sie aber als DUAL (`btif_get_device_type: type 2`) und versucht zuerst BR/EDR. Es endet immer bei `L2CA_RemoveFixedChnl CID:0x0006 not connected` / `btm_proc_smp_cback: p_dev_rec is NULL`. Seit 2.2 erzwingt die Kopplung `createBond(TRANSPORT_LE)` und ist in 0,9 s fertig |
+| Eine Nacht im Standby, am Morgen reagiert die Fernbedienung nicht | Im Tiefstandby trennt der Fernseher die BLE-HID-Verbindung selbst (HCI `0x16` = 22, vom lokalen Host beendet — kein Timeout 8, nicht die Fernbedienung 19), und sie kommt nicht von allein zurück. Dieser Stack sendet außerdem **kein** `hid.profile.CONNECTION_STATE_CHANGED`, reines Lauschen auf Disconnects bringt also nichts. Seit 2.3 verbindet ein Guard-Service bei `SCREEN_ON` / Boot neu und prüft alle 6 s den Kernel-Eingabeknoten |
 
 So sieht die erste Mauer aus – der Spinner dreht, während im Log weiter das Gerät auftaucht:
 
@@ -64,7 +65,7 @@ Lieber fertig statt selbst gebaut? Die vorkompilierten APKs gibt es unter [Relea
 
 | Datei | Version | Inhalt |
 |---|---|---|
-| [btpair.apk](https://github.com/koukanana/openappletvremot/releases/latest/download/btpair.apk) | 2.2 | Kopplungsassistent: Scannen / Koppeln / HID-Verbindung / Diagnose / Mapping-Status |
+| 2.3 | Kopplungsassistent: Scannen / Koppeln / HID-Verbindung / Diagnose / Mapping-Status / automatische Neuverbindung nach Aufwachen und Boot |
 | [btremap.apk](https://github.com/koukanana/openappletvremot/releases/latest/download/btremap.apk) | 1.1 | Tasten-Remapping-Dienst: Home / TV / Sprache auf ein anderes Ziel legen |
 
 ```bash
@@ -163,6 +164,25 @@ Zwei APKs, zusammen unter 20 KB, beide ohne Root:
 
 Warum kein „Taste A abfangen und Taste B senden“: `INJECT_EVENTS` ist eine Signature-Permission, die Drittanbieter-Apps nicht bekommen. Die Obergrenze des Remappings ist also „globale Aktion + Activity-Start“ – und Home sowie TV passen genau hinein.
 
+## Automatische Neuverbindung nach dem Aufwachen (seit 2.3)
+
+Einmal koppeln, nie wieder tippen. BTPair bringt einen Vordergrund-`GuardService` mit:
+
+- **Aufwachen**: `android.intent.action.SCREEN_ON` — hier 4 ms nach dem Aufwachen, früher als Sonys privates `com.sony.dtv.intent.action.SCREEN_ON`, das nur an Sony-Pakete geht.
+- **Boot**: `BOOT_COMPLETED` plus `START_STICKY`.
+- **Rückfallebene**: alle 6 s den Kernel-Eingabeknoten prüfen. Dieser Stack sendet **kein** HID-Disconnect-Broadcast (50 vorn + 50 hinten über 2 Minuten, kein einziges `hid.profile`), reine Event-Logik verpasst Abbrüche.
+- Neuversuche nach 0 / 1,5 / 4 / 9 / 15 s; „`state=2`, aber kein Eingabeknoten“ läuft über den Pfad erst trennen, dann verbinden.
+- Trennen schaltet die Automatik stumm (`--ez mute true|false` geht auch per adb).
+
+Jeder Abbruch landet in:
+
+```bash
+adb shell cat /sdcard/Android/data/com.atvremote.pair/files/btpair-guard.log
+```
+
+Zeilen wie `DROP C0:5D:... hidState=0 btOn=true interactive=true lastOkAgo=13500s`, danach `RECOVERED ... gap=4s`.
+
+
 ## Zur Sprachtaste (ungeprüft, nicht unmöglich)
 
 Bekannte Fakten: Dieser Fernseher hat **kein eingebautes Mikrofon** – `/proc/asound/cards` ist leer, `audio_policy` listet keine Eingabegeräte, `pm list features` kennt nur `android.hardware.audio.output`. Sonys Sprachkette lautet „Mikrofon der Fernbedienung → Rückkanal über Bluetooth → Erkennung im Fernseher“. Wird die Sprachtaste also auf „Sprache starten“ gelegt, erscheint vielleicht die Oberfläche, aber es gibt auf der Fernseher-Seite nichts, was Ton aufnimmt.
@@ -214,6 +234,7 @@ Wer einen anderen Fernseher hat: PRs sind sehr willkommen. Einfach testen, Model
 
 | Version | Datum | Änderungen |
 |---|---|---|
+| v2.3 | 2026-12-06 | Guard-Service: automatische Neuverbindung bei Boot / `SCREEN_ON`, 6-s-Polling als Rückfallebene (dieser Stack sendet kein HID-Disconnect-Broadcast); Zeitpunkt und Kontext in `btpair-guard.log`; manuelles Trennen schaltet die Automatik stumm |
 | [v2.2](https://github.com/koukanana/openappletvremot/releases/tag/v2.2) | 2026-11-21 | Behebt „Entkoppeln → neu koppeln → UI okay, aber keine Taste": Prüfung des Eingabeknotens, HID-Trennung vor dem Entkoppeln, `Reparieren` per Tipp, LE-erzwungene Kopplung (30 s → 0,9 s) |
 | v2.1 | 2026-11-21 | App-Icon und Name, Mapping-Karte unten rechts, Fokus-Zustand sprengt den Button nicht mehr |
 | v2.0 | 2026-11-21 | Vollständige GUI: Gerät aus der Liste wählen, Statuspanel rechts, Neuverbinden und Entkoppeln |
